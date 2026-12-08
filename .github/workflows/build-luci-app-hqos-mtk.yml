@@ -124,7 +124,19 @@ jobs:
         run: |
           ./scripts/feeds install -p luci \
             luci-base luci-lua-runtime luci-lib-nixio luci-lib-jsonc
-
+            
+      - name: Patch LuCI Lemon source for GCC 13
+        working-directory: ${{ env.SDK_DIR }}
+        run: |
+          sed -i \
+            -e 's/^void FindRulePrecedences();/void FindRulePrecedences(struct lemon *);/' \
+            -e 's/^void FindFirstSets();/void FindFirstSets(struct lemon *);/' \
+            -e 's/^void FindStates();/void FindStates(struct lemon *);/' \
+            -e 's/^void FindLinks();/void FindLinks(struct lemon *);/' \
+            -e 's/^void FindFollowSets();/void FindFollowSets(struct lemon *);/' \
+            -e 's/^void FindActions();/void FindActions(struct lemon *);/' \
+            feeds/luci/modules/luci-base/src/contrib/lemon.c
+            
       - name: Configure SDK
         working-directory: ${{ env.SDK_DIR }}
         run: |
