@@ -1,0 +1,167 @@
+name: Build luci-app-hqos-mtk
+
+on:
+  workflow_dispatch:
+    inputs:
+      sdk_source:
+        description: SDK 来源
+        required: false
+        default: immortalwrt
+        type: choice
+        options:
+          - immortalwrt
+          - openwrt
+      openwrt_version:
+        description: OpenWrt / ImmortalWrt 版本
+        required: false
+        default: '24.10.0'
+      openwrt_subtarget:
+        description: MediaTek 子目标
+        required: false
+        default: filogic
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-luci-app-hqos-mtk.yml'
+      - 'Luci-app/luci-app-hqos-mtk/**'
+  pull_request:
+    paths:
+      - '.github/workflows/build-luci-app-hqos-mtk.yml'
+      - 'Luci-app/luci-app-hqos-mtk/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      SDK_SOURCE: ${{ inputs.sdk_source || 'immortalwrt' }}
+      OPENWRT_VERSION: ${{ inputs.openwrt_version || '24.10.0' }}
+      OPENWRT_TARGET: mediatek
+      OPENWRT_SUBTARGET: ${{ inputs.openwrt_subtarget || 'filogic' }}
+      PKG_NAME: luci-app-hqos-mtk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang curl file flex bison g++ gawk gcc-multilib \
+            gettext git libncurses5-dev libssl-dev python3 python3-pyelftools \
+            python3-setuptools rsync subversion swig unzip wget zlib1g-dev zstd
+
+      - name: Download SDK
+        run: |
+          set -eux
+          sdk_target_id="${OPENWRT_TARGET}-${OPENWRT_SUBTARGET}"
+
+          case "$SDK_SOURCE" in
+            openwrt)
+              sdk_base_url="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}"
+              sdk_prefix='openwrt-sdk'
+              ;;
+            immortalwrt)
+              if echo "$OPENWRT_VERSION" | grep -q 'SNAPSHOT'; then
+                sdk_base_url="https://downloads.immortalwrt.org/snapshots/targets/${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}"
+              else
+                sdk_base_url="https://downloads.immortalwrt.org/releases/${OPENWRT_VERSION}/targets/${OPENWRT_TARGET}/${OPENWRT_SUBTARGET}"
+              fi
+              sdk_prefix='immortalwrt-sdk'
+              ;;
+            *)
+              echo "不支持的 SDK 来源：$SDK_SOURCE" >&2
+              exit 1
+              ;;
+          esac
+
+          sdk_file="$(curl -fsSL "$sdk_base_url/" | grep -oE "${sdk_prefix}-${OPENWRT_VERSION}-${sdk_target_id}_[^\"[:space:]]+\.tar\.zst" | head -n1 || true)"
+          if [ -z "$sdk_file" ] && [ "$SDK_SOURCE" = immortalwrt ]; then
+            sdk_file="$(curl -fsSL "$sdk_base_url/" | grep -oE "${sdk_prefix}-${sdk_target_id}_[^\"[:space:]]+\.tar\.zst" | head -n1 || true)"
+          fi
+          test -n "$sdk_file"
+
+          wget -q "$sdk_base_url/$sdk_file" -O sdk.tar.zst
+          tar --zstd -xf sdk.tar.zst
+          sdk_dir="$(find . -maxdepth 1 -type d -name "${sdk_prefix}-*" | head -n1)"
+          test -n "$sdk_dir"
+          echo "SDK_DIR=$sdk_dir" >> "$GITHUB_ENV"
+
+      - name: Update feeds
+        working-directory: ${{ env.SDK_DIR }}
+        run: ./scripts/feeds update -a
+
+      - name: Add package to LuCI feed
+        run: |
+          set -eux
+          package_src="$GITHUB_WORKSPACE/Luci-app/luci-app-hqos-mtk"
+          test -f "$package_src/Makefile"
+          grep -q "^PKG_NAME:=${PKG_NAME}$" "$package_src/Makefile"
+
+          sdk_feed_dir="$SDK_DIR/feeds/luci/applications/$PKG_NAME"
+          sdk_pkg_dir="$SDK_DIR/package/feeds/luci/$PKG_NAME"
+          mkdir -p "$(dirname "$sdk_feed_dir")" "$(dirname "$sdk_pkg_dir")"
+          rm -rf "$sdk_feed_dir" "$sdk_pkg_dir"
+          rsync -a "$package_src/" "$sdk_feed_dir/"
+
+          find "$sdk_feed_dir" -type f \( \
+            -name Makefile -o \
+            -name '*.sh' -o \
+            -path '*/root/etc/init.d/*' -o \
+            -path '*/root/etc/uci-defaults/*' -o \
+            -path '*/root/usr/libexec/*' \
+          \) -exec sed -i 's/\r$//' {} +
+
+          ln -sfn "../../../feeds/luci/applications/$PKG_NAME" "$sdk_pkg_dir"
+          test -f "$sdk_pkg_dir/Makefile"
+
+      - name: Install LuCI package definitions
+        working-directory: ${{ env.SDK_DIR }}
+        run: |
+          ./scripts/feeds install -p luci \
+            luci-base luci-lua-runtime luci-lib-nixio luci-lib-jsonc
+
+      - name: Configure SDK
+        working-directory: ${{ env.SDK_DIR }}
+        run: |
+          set -eux
+          sed -i 's/^\([[:space:]]*install --version | \)grep GNU/\1grep -E "GNU|uutils"/' include/prereq-build.mk
+          echo "CONFIG_PACKAGE_${PKG_NAME}=y" >> .config
+          make defconfig
+          grep "^CONFIG_PACKAGE_${PKG_NAME}=y$" .config
+
+      - name: Compile package
+        working-directory: ${{ env.SDK_DIR }}
+        run: |
+          make "package/feeds/luci/${PKG_NAME}/compile" -j"$(nproc)" V=s || \
+            make "package/feeds/luci/${PKG_NAME}/compile" -j1 V=sc
+
+      - name: Collect build artifacts
+        run: |
+          set -eux
+          artifact_dir="$RUNNER_TEMP/${PKG_NAME}-artifacts"
+          mkdir -p "$artifact_dir"
+
+          find "$SDK_DIR/bin/packages" -type f \( \
+            -name "${PKG_NAME}*.ipk" -o \
+            -name "${PKG_NAME}*.apk" \
+          \) -exec cp -f {} "$artifact_dir/" \;
+
+          if ! find "$artifact_dir" -maxdepth 1 -type f | grep -q .; then
+            echo "没有找到编译生成的 ${PKG_NAME} 包。" >&2
+            find "$SDK_DIR/bin/packages" -maxdepth 4 -type f | sort >&2
+            exit 1
+          fi
+
+          echo "ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"
+          find "$artifact_dir" -type f -maxdepth 1 -print
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-hqos-mtk-mediatek-${{ env.OPENWRT_SUBTARGET }}
+          path: ${{ env.ARTIFACT_DIR }}
